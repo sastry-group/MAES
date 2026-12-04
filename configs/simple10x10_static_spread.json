@@ -1,0 +1,125 @@
+{
+  "name": "simple10x10_static_spread",
+  "grid": {
+    "height": 10,
+    "width": 10,
+    "neighbors": "4"
+  },
+  "rois": [
+    {
+      "name": "roi_a",
+      "shape": {
+        "type": "rect",
+        "rect": [
+          0,
+          1,
+          2,
+          3
+        ]
+      },
+      "weight": 2.0
+    },
+    {
+      "name": "roi_b",
+      "shape": {
+        "type": "rect",
+        "rect": [
+          1,
+          6,
+          3,
+          8
+        ]
+      },
+      "weight": 1.0
+    },
+    {
+      "name": "roi_c",
+      "shape": {
+        "type": "rect",
+        "rect": [
+          3,
+          3,
+          5,
+          5
+        ]
+      },
+      "weight": 3.0
+    },
+    {
+      "name": "roi_d",
+      "shape": {
+        "type": "rect",
+        "rect": [
+          4,
+          8,
+          6,
+          10
+        ]
+      },
+      "weight": 1.5
+    },
+    {
+      "name": "roi_e",
+      "shape": {
+        "type": "rect",
+        "rect": [
+          6,
+          0,
+          8,
+          2
+        ]
+      },
+      "weight": 2.5
+    },
+    {
+      "name": "roi_f",
+      "shape": {
+        "type": "rect",
+        "rect": [
+          7,
+          5,
+          9,
+          7
+        ]
+      },
+      "weight": 1.0
+    },
+    {
+      "name": "roi_g",
+      "shape": {
+        "type": "rect",
+        "rect": [
+          8,
+          2,
+          10,
+          4
+        ]
+      },
+      "weight": 2.0
+    },
+    {
+      "name": "roi_h",
+      "shape": {
+        "type": "rect",
+        "rect": [
+          5,
+          5,
+          6,
+          7
+        ]
+      },
+      "weight": 1.5
+    }
+  ],
+  "obstacles": {
+    "cells": []
+  },
+  "start": {
+    "rect": [
+      0,
+      0,
+      1,
+      1
+    ]
+  }
+}

@@ -24,6 +24,19 @@ Epoch-length modes
                    when agents have different data, i.e. with --comm graph / radius)
   early_sync  : legacy variant: each agent counts only its OWN visits; all agents switch
                 together once every agent has M_e own visits in every cell
+  doubling : MAC-DT doubling trick (--comm full only)
+  oracle   : baseline with the density KNOWN: every agent runs the MH chain targeting rho* from
+             step 1 (no GP, no epochs; one log row). Regret of the best chain from these starts.
+  <mode>_fmmc : any mode above with the fastest mixing reversible chain (Boyd, Diaconis, Xiao 2004)
+             instead of Metropolis-Hastings, e.g. oracle_fmmc, early_fmmc, early_async_fmmc. One SDP per
+             epoch (needs cvxpy, ~10 s on 10x10): cheap for oracle_fmmc (one solve), ~15 min per run for
+             early, too slow for fixed100 / doubling. Can sit in the same folder as the MH runs.
+
+Saved per run (<out>/runs/<mode>_<seed>.npz): regret, err, trk at the checkpoints K, the epoch log,
+D_u, wall_s (each epoch row also has lam2 = second eigenvalue lambda_r of that epoch's chain,
+spectral gap = 1 - lam2, for every mode), and for modes run through the communication loop (--comm graph / radius, and the
+*_async modes) also held (M, nK) = each agent's dataset size at K and recv (M, nK) = observations it
+received from other agents through K. <out>/epochs.csv = one row per agent epoch.
 
 Communication (--comm)
   full   : one shared GP (default; the modes above behave exactly as before)
@@ -64,6 +77,7 @@ Each run keeps only a running sum of the per-step error and records the regret a
 about --checkpoints log-spaced values of K, so memory stays small at any horizon.
 """
 import argparse
+import csv
 import json
 import math
 import os
@@ -167,12 +181,47 @@ def mh_kernel(pi, nbrs):
     return P
 
 
-def gamma_constant(P, pi):
-    """Gamma = (1 + max(0, lambda_r)) / (1 - max(0, lambda_r)), lambda_r second-largest eigenvalue."""
+def fmmc_kernel(pi, nbrs):
+    """Fastest mixing reversible chain with stationary pi on the grid graph (Boyd, Diaconis, Xiao 2004,
+    Sec. 6): minimise the SLEM ||Pi^1/2 P Pi^-1/2 - q q^T||_2, q = sqrt(pi), as an SDP over the symmetric
+    edge flows w_ij = pi_i P_ij >= 0 (self-loops take the rest). Needs cvxpy; ~10 s per solve on 10x10 (SCS)."""
+    import cvxpy as cp
+    import scipy.sparse as sp
+    R = len(pi)
+    edges = np.array(sorted({(min(i, j), max(i, j)) for i in range(R) for j in nbrs[i]}))
+    I, J = edges[:, 0], edges[:, 1]
+    m, ar = len(edges), np.arange(len(edges))
+    s, q = 1 / np.sqrt(pi), np.sqrt(pi)
+    B = sp.csr_matrix((np.ones(2 * m), (np.r_[I, J], np.r_[ar, ar])), shape=(R, m))     # node-edge incidence
+    # vec(Pi^-1/2 W Pi^-1/2) = vec(I) + G w   (column-major)
+    G = sp.csr_matrix((np.r_[s[I] * s[J], s[I] * s[J], -s[I] ** 2, -s[J] ** 2],
+                       (np.r_[I + R * J, J + R * I, I + R * I, J + R * J], np.r_[ar, ar, ar, ar])),
+                      shape=(R * R, m))
+    w, t = cp.Variable(m, nonneg=True), cp.Variable()
+    A = cp.reshape(np.eye(R).flatten(order="F") + G @ w, (R, R), order="F")
+    C = (A + A.T) / 2 - np.outer(q, q)
+    cp.Problem(cp.Minimize(t), [B @ w <= pi, C << t * np.eye(R), C >> -t * np.eye(R)]).solve(solver="SCS")
+    wv = np.maximum(w.value, 0.0)
+    P = np.zeros((R, R))
+    P[I, J], P[J, I] = wv / pi[I], wv / pi[J]
+    np.fill_diagonal(P, np.maximum(1 - P.sum(1), 0.0))
+    return P / P.sum(1, keepdims=True)
+
+
+KERNELS = {"mh": mh_kernel, "fmmc": fmmc_kernel}
+
+
+def second_eig(P, pi):
+    """lambda_r: second-largest eigenvalue of the (reversible) kernel P with stationary pi.
+    Spectral gap gamma = 1 - lambda_r."""
     d = np.sqrt(pi)
     S = d[:, None] * P / d[None, :]
-    lam = np.sort(np.linalg.eigvalsh((S + S.T) / 2))[-2]
-    m = max(0.0, lam)
+    return float(np.sort(np.linalg.eigvalsh((S + S.T) / 2))[-2])
+
+
+def gamma_constant(P, pi, lam=None):
+    """Gamma = (1 + max(0, lambda_r)) / (1 - max(0, lambda_r)), lambda_r second-largest eigenvalue."""
+    m = max(0.0, second_eig(P, pi) if lam is None else lam)
     return (1 + m) / (1 - m)
 
 
@@ -337,9 +386,10 @@ def _agents_loop(cfg, mode, x, f, nbrs, gp, rho_star, eta, gam, visits, Kc, reg,
             e[a] += 1
             beta = math.sqrt(2 * math.log(R * math.pi ** 2 * e[a] ** 2 / (6 * d1)))
             rb = (1 - gam) * softmax(eta * (mu + beta * sd)) + gam / R
-            P = mh_kernel(rb, nbrs)
+            P = KERNELS[cfg.get("chain", "mh")](rb, nbrs)
             rmin = rb.min()
-            G = gamma_constant(P, rb)
+            lam2 = second_eig(P, rb)
+            G = gamma_constant(P, rb, lam2)
             dm = (6 * d2 / (math.pi ** 2 * e[a] ** 2)) ** (1 / M)
             ell = math.log(R / rmin / dm)
             cum[a], rbar[a] = np.cumsum(P, 1), rb
@@ -350,7 +400,7 @@ def _agents_loop(cfg, mode, x, f, nbrs, gp, rho_star, eta, gam, visits, Kc, reg,
             k_start[a] = k
             run_acc[a] = 0.0
             info[a] = dict(agent=int(a), e=int(e[a]), k_start=int(k), cap=int(cap[a]), Me=float(Me[a]),
-                           rho_min=float(rmin), Gamma=float(G), ell=float(ell),
+                           rho_min=float(rmin), Gamma=float(G), lam2=lam2, ell=float(ell),
                            est_err=float(np.abs(rb - rho_star).sum()),
                            rmse=float(np.sqrt(np.mean((mu - f) ** 2))), msll=msll(mu, sd, f))
         dt = (time.perf_counter() - t0) / len(agents)
@@ -429,9 +479,11 @@ def comm_adjacency(kind, M, p=0.3, r=0.5, seed=0, d=2):
 @njit(cache=True)
 def _run_comm(x, cum, f, sigma, visits, cnt, tot, rho_star, rho_bar, own, pooled, t_ep, cap, Me,
               Lfix, steps_left, k, cum_err, Kc, reg, err_k, trk_k, ci, rule, done, A, use_radius,
-              r2, cr, cc, ys, recv, dat):
+              r2, cr, cc, ys, recv, dat, held_k, recv_k):
     """Limited communication: cnt/tot (M,R) hold each agent's own GP data; dat (M,R) counts the
     observations each agent has received (own + neighbours') since its epoch started.
+    held_k / recv_k (M, nK): at every checkpoint, the size of each agent's dataset (own + received,
+    all epochs so far) and the cumulative number of observations it received from other agents.
     rule: 0 early_async, 1 early (sync, pooled), 2 computed (sync), 3 fixed, 4 computed_async,
     5 early_sync. Returns (k, steps taken, cum_err, ci); sets done[a] for agents that switch."""
     M, R = own.shape
@@ -481,6 +533,12 @@ def _run_comm(x, cum, f, sigma, visits, cnt, tot, rho_star, rho_bar, own, pooled
             for r in range(R):
                 s2 += abs(visits[r] * inv - rho_bar[r])
             trk_k[ci] = s2
+            for a in range(M):
+                h = 0.0
+                for r in range(R):
+                    h += cnt[a, r]
+                held_k[a, ci] = h                  # dataset size of agent a at step k
+                recv_k[a, ci] = recv[a]            # received from others, steps 1..k
             ci += 1
         any_done = False
         if rule == 0 or rule == 4:                # per-agent clocks
@@ -516,7 +574,8 @@ def _run_comm(x, cum, f, sigma, visits, cnt, tot, rho_star, rho_bar, own, pooled
 RULES = {"early_async": 0, "early": 1, "computed": 2, "computed_async": 4, "early_sync": 5}
 
 
-def _comm_loop(cfg, mode, x, f, coords, nbrs, Kmat, rho_star, eta, gam, visits, Kc, reg, err_k, trk_k):
+def _comm_loop(cfg, mode, x, f, coords, nbrs, Kmat, rho_star, eta, gam, visits, Kc, reg, err_k, trk_k,
+               held_k, recv_k):
     """All modes under --comm graph / radius: every agent keeps its own GP data."""
     R, M = len(f), cfg["agents"]
     steps, alpha, d1, d2 = cfg["steps"], cfg["alpha"], cfg["delta1"], cfg["delta2"]
@@ -559,13 +618,14 @@ def _comm_loop(cfg, mode, x, f, coords, nbrs, Kmat, rho_star, eta, gam, visits, 
             e[a] += 1
             beta = math.sqrt(2 * math.log(R * math.pi ** 2 * e[a] ** 2 / (6 * d1)))
             rb = (1 - gam) * softmax(eta * (mu + beta * sd)) + gam / R
-            P = mh_kernel(rb, nbrs)
+            P = KERNELS[cfg.get("chain", "mh")](rb, nbrs)
             rmin = rb.min()
             Me[a] = (q_theta[a] if per_agent else 1.0) * e[a] ** alpha
+            lam2 = second_eig(P, rb)                  # logged for every mode, fixed included
             if rule == 3:
                 G, ell, cap[a] = float("nan"), float("nan"), Lfix
             else:
-                G = gamma_constant(P, rb)
+                G = gamma_constant(P, rb, lam2)
                 dm = (6 * d2 / (math.pi ** 2 * e[a] ** 2)) ** (1 / M)
                 ell = math.log(R / rmin / dm)
                 cap[a] = math.ceil(2 * Me[a] / rmin + G * ell / (2 * rmin ** 2))
@@ -576,7 +636,7 @@ def _comm_loop(cfg, mode, x, f, coords, nbrs, Kmat, rho_star, eta, gam, visits, 
             run_acc[a] = 0.0
             recv0[a] = recv[a]
             info[a] = dict(agent=int(a), e=int(e[a]), k_start=int(k), cap=int(cap[a]), Me=float(Me[a]),
-                           q=float(q[a]), rho_min=float(rmin), Gamma=float(G), ell=float(ell),
+                           q=float(q[a]), rho_min=float(rmin), Gamma=float(G), lam2=lam2, ell=float(ell),
                            est_err=float(np.abs(rb - rho_star).sum()),
                            rmse=float(np.sqrt(np.mean((mu - f) ** 2))), msll=msll(mu, sd, f),
                            data_frac=float(cnt[a].sum() / (M * k)) if k else float("nan"),
@@ -593,7 +653,7 @@ def _comm_loop(cfg, mode, x, f, coords, nbrs, Kmat, rho_star, eta, gam, visits, 
         k, t, cum_err, ci = _run_comm(x, cum, f, cfg["sigma"], visits, cnt, tot, rho_star, rbar.mean(0),
                                       own, pooled, t_ep, cap, Me, Lfix, steps - k, k, cum_err, Kc, reg,
                                       err_k, trk_k, ci, rule, done, A, use_radius, r2, cr, cc, ys, recv,
-                                      dat)
+                                      dat, held_k, recv_k)
         run_acc += time.perf_counter() - t0
         ended = np.flatnonzero(done) if k < steps else np.arange(M)
         for a in ended:
@@ -606,6 +666,8 @@ def _comm_loop(cfg, mode, x, f, coords, nbrs, Kmat, rho_star, eta, gam, visits, 
 
 # ---------------------------------------------------------------- run
 def run(cfg, mode, seed):
+    if mode.endswith("_fmmc"):                    # <mode>_fmmc: same rule, fastest mixing chain instead of MH
+        cfg, mode = dict(cfg, chain="fmmc"), mode[:-len("_fmmc")]
     rng = np.random.default_rng(seed)
     _seed(seed)                                   # seeds the compiled loop's generator
     # coords, nbrs = build_grid(cfg["n"], cfg["nofly"])
@@ -647,6 +709,17 @@ def run(cfg, mode, seed):
                np.zeros(1), np.zeros(1), np.zeros(1), 0, 0, 0, 0.0, Kc, np.zeros(len(Kc)),
                np.zeros(len(Kc)), np.zeros(len(Kc)), 0, False, 1.0, False, np.zeros(1), np.zeros(1),
                np.zeros(1, np.int64))
+    if mode == "oracle":                          # density known: chain targets rho* from step 1, no GP
+        P = KERNELS[cfg.get("chain", "mh")](rho_star, nbrs)
+        k, t, _, _ = _run_epoch(x, np.cumsum(P, 1), f, cfg["sigma"], visits, gp.count, gp.total,
+                                rho_star, rho_star, steps, steps, 0, 0.0, Kc, reg, err_k, trk_k, 0,
+                                False, 1.0, False, np.zeros(R), np.zeros(R), np.full(R, -1, np.int64))
+        epochs = [dict(e=1, k_start=0, steps=int(t), cap=int(steps), Me=float("nan"),
+                       min_visits=float(visits.min()), rho_min=float(rho_star.min()),
+                       Gamma=float("nan"), lam2=second_eig(P, rho_star), ell=float("nan"),
+                       est_err=0.0, rmse=0.0,
+                       msll=float("nan"), plan_s=0.0, run_s=0.0)]
+        return dict(regret=reg, err=err_k, trk=trk_k), epochs, float(np.abs(1 / R - rho_star).sum())
     if mode == "doubling" and cfg.get("comm", "full") != "full":
         raise ValueError("--modes doubling is implemented for --comm full only")
     if cfg.get("comm", "full") != "full" or mode in ("computed_async", "early_async"):
@@ -656,11 +729,14 @@ def run(cfg, mode, seed):
                   np.zeros(1), np.zeros(M_, np.int64), np.ones(M_, np.int64), np.ones(M_), 1, 0, 0, 0.0,
                   Kc, np.zeros(len(Kc)), np.zeros(len(Kc)), np.zeros(len(Kc)), 0, 0,
                   np.zeros(M_, np.bool_), np.zeros((M_, M_), np.bool_), False, 1.0, np.zeros(1),
-                  np.zeros(1), np.zeros(M_), np.zeros(M_), np.zeros((M_, 1)))
+                  np.zeros(1), np.zeros(M_), np.zeros(M_), np.zeros((M_, 1)),
+                  np.zeros((M_, len(Kc))), np.zeros((M_, len(Kc))))
+        held_k = np.full((M, len(Kc)), np.nan)
+        recv_k = np.full((M, len(Kc)), np.nan)
         epochs = _comm_loop(cfg, mode, x, f, coords, nbrs, gp.K, rho_star, eta, gam, visits, Kc,
-                            reg, err_k, trk_k)
+                            reg, err_k, trk_k, held_k, recv_k)
         D_u = float(np.abs(1 / R - rho_star).sum())
-        return dict(regret=reg, err=err_k, trk=trk_k), epochs, D_u
+        return dict(regret=reg, err=err_k, trk=trk_k, held=held_k, recv=recv_k), epochs, D_u
     if mode in ("early_sync", "early_async"):
         _run_agents(np.zeros(1, np.int64), np.ones((1, 1, 1)), np.zeros(1), 0.0, np.zeros(1),
                     np.zeros(1), np.zeros(1), np.zeros(1), np.zeros(1), np.zeros((1, 1)),
@@ -681,10 +757,11 @@ def run(cfg, mode, seed):
         mu, sd = gp.posterior()
         beta = math.sqrt(2 * math.log(R * math.pi ** 2 * e * e / (6 * d1)))
         rho_bar = (1 - gam) * softmax(eta * (mu + beta * sd)) + gam / R
-        P = mh_kernel(rho_bar, nbrs)
+        P = KERNELS[cfg.get("chain", "mh")](rho_bar, nbrs)
         cum = np.cumsum(P, 1)
         rmin = rho_bar.min()
         Me = e ** alpha
+        lam2 = second_eig(P, rho_bar)             # logged for every mode, fixed / doubling included
         if mode.startswith("fixed"):              # constant epoch length, no visitation guarantee
             G, ell = float("nan"), float("nan")
             cap = fixed_len
@@ -692,7 +769,7 @@ def run(cfg, mode, seed):
             G, ell = float("nan"), float("nan")
             cap = steps
         else:
-            G = gamma_constant(P, rho_bar)
+            G = gamma_constant(P, rho_bar, lam2)
             dm = (6 * d2 / (math.pi ** 2 * e * e)) ** (1 / M)
             ell = math.log(R / rmin / dm)
             cap = math.ceil(2 * Me / rmin + G * ell / (2 * rmin ** 2))
@@ -704,7 +781,7 @@ def run(cfg, mode, seed):
         t2 = time.perf_counter()
         epochs.append(dict(e=e, k_start=k0, steps=t, cap=int(cap), Me=float(Me),
                            min_visits=float((gp.count - before).min()),
-                           rho_min=float(rmin), Gamma=float(G), ell=float(ell),
+                           rho_min=float(rmin), Gamma=float(G), lam2=lam2, ell=float(ell),
                            est_err=float(np.abs(rho_bar - rho_star).sum()),
                            rmse=float(np.sqrt(np.mean((mu - f) ** 2))), msll=msll(mu, sd, f),
                            plan_s=t1 - t0, run_s=t2 - t1))
@@ -749,6 +826,8 @@ def main():
     ap.add_argument("--lengthscale", type=float, default=1.5)
     ap.add_argument("--kvar", type=float, default=4.0)
     ap.add_argument("--kernel", choices=["se", "matern32"], default="se")
+    ap.add_argument("--chain", choices=["mh", "fmmc"], default="mh",
+                    help="kernel for modes without the _fmmc suffix (default mh; prefer the suffix)")
     ap.add_argument("--comm", choices=["full", "graph", "radius"], default="full",
                     help="full: one shared GP (default); graph: fixed graph (--graph); "
                          "radius: share each observation with agents within --comm-radius cells")
@@ -767,7 +846,9 @@ def main():
     ap.add_argument("--steps", type=int, default=200000, help="time steps per agent")
     ap.add_argument("--seeds", type=int, default=5)
     ap.add_argument("--modes", nargs="+", default=["computed", "early"],
-                    help="any of: computed, computed_async, early, early_sync, early_async, fixed, fixed<L>")
+                    help="any of: computed, computed_async, early, early_sync, early_async, fixed, fixed<L>, "
+                         "doubling (MAC-DT, --comm full only), oracle (known density, no learning); add the suffix "
+                         "_fmmc to any of them for the fastest mixing chain, e.g. oracle_fmmc early_fmmc")
     ap.add_argument("--fixed-len", dest="fixed_len", type=int, default=1000,
                     help="epoch length (steps per agent) for --modes fixed")
     ap.add_argument("--eps", type=float, nargs="+", default=None,
@@ -854,6 +935,19 @@ def main():
                  trk=np.array([out[(mode, sd)][0]["trk"] for sd in range(a.seeds)]))
     with open(os.path.join(a.out, "summary.json"), "w") as fh:
         json.dump(summary, fh, indent=2)
+    # per-agent, per-epoch CSV: n_e = steps, own data = steps, held = steps + received
+    with open(os.path.join(a.out, "epochs.csv"), "w", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(["mode", "seed", "agent", "e", "k_start", "n_e", "cap", "received", "held",
+                    "nbhd", "min_visits", "lam2", "truncated"])
+        for (mode, sd), (_, ep) in sorted(out.items()):
+            last = {x.get("agent", -1): i for i, x in enumerate(ep)}      # last epoch is cut by the horizon
+            for i, x in enumerate(ep):
+                g = x.get("agent", -1)
+                rec = x.get("received", (a.agents - 1) * x["steps"])
+                w.writerow([mode, sd, g, x["e"], x["k_start"], x["steps"], x["cap"], rec,
+                            x["steps"] + rec, x.get("q", float("nan")), x["min_visits"],
+                            x.get("lam2", float("nan")), int(i == last[g])])
     print(json.dumps({m: {k: v for k, v in d.items() if k != "epochs_seed0"}
                       for m, d in summary["modes"].items()}, indent=2))
     print(f"D_u (uniform baseline) = {D_u:.4f}")
@@ -867,7 +961,9 @@ def plot(Kc, results, D_u, eps_list, path):
     from scipy.stats import t as student_t
     colors = {"computed": "#2a78d6", "early": "#eb6834", "fixed": "#1baf7a",
               "fixed100": "#7a3ec2", "fixed1000": "#1baf7a", "fixed10000": "#8a8a85",
-              "early_sync": "#b5179e", "early_async": "#0f8b8d"}
+              "early_sync": "#b5179e", "early_async": "#0f8b8d", "computed_async": "#7fb0ec",
+              "doubling": "#c9a227", "oracle": "#0b0b0b",
+              "oracle_fmmc": "#8a8a85"}
     fig, ax = plt.subplots(figsize=(6.5, 4.2), facecolor="#fcfcfb")
     ax.set_facecolor("#fcfcfb")
     for mode, (C, logs) in results.items():
